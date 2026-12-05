@@ -10,8 +10,8 @@ ipiptest: ipiptest.c
 	gcc -o ipiptest -std=gnu99 -g -Wall ipiptest.c ipdb-c/ipdb.c -ljson-c
 	./ipiptest
 
-docker:  ipdescd 17monipdb.datx
-	gcc -static -o ipdescd -Wall ipdescd.c ipip.c
+docker:  ipdescd ipipfree.ipdb dbip-city-lite-2026-06.mmdb
+	gcc -static -o ipdescd -Wall ipdescd.c ipdb-c/ipdb.c -ljson-c -lmaxminddb
 	docker build -t ipdesc .
 
 indent: ipdescd.c ipiptest.c shmcount.c

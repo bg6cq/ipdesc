@@ -31,7 +31,9 @@ int fork_and_do = 0;
 int debug = 0;
 int ipv6 = 0;
 char mmdbfilename[MAXLEN];
-char *sandbox_user = "nobody";	// -u user: chroot+setuid, default nobody; "-u root" disables
+int drop_priv = 1;		// -r: disable the chroot+setuid sandbox entirely
+char sandbox_user[64] = "nobody";	// -u user: chroot+setuid, default nobody; "-u root" also disables
+char jail_dir[128] = ".";	// -j: chroot directory, default "." (the startup directory)
 
 #include "shmcount.c"
 
@@ -221,11 +223,13 @@ void set_socket_keepalive(int fd)
 void usage(void)
 {
 	printf("Usage:\n");
-	printf("   ipdescd [ -d debug_level ] [ -f ] [ -6 ] [ -u user ] -m mmdbfile_name [ tcp_port ]\n");
+	printf("   ipdescd [ -d debug_level ] [ -f ] [ -6 ] [ -u user ] [ -j jail_dir ] [ -r ] -m mmdbfile_name [ tcp_port ]\n");
 	printf("        -d debug, level 1: print socket op, 2: print msg\n");
 	printf("        -f fork and do\n");
 	printf("        -6 support ipv6\n");
 	printf("        -u user: chroot+setuid to user after listen (default nobody; -u root disables)\n");
+	printf("        -j jail directory for chroot (default \".\", the startup directory)\n");
+	printf("        -r do NOT chroot/setuid after init (disable privilege drop)\n");
 	printf("        -m mmdbfile_name\n");
 	printf("        default port is 80\n");
 	exit(0);
@@ -278,39 +282,51 @@ int bind_and_listen(void)
 	return listenfd;
 }
 
-// All file resources the daemon needs are opened before this point: both
-// databases are loaded, the listening socket is bound, /dev/null idle fd
-// exists and the shared-memory counter is attached. The event loop below
-// only touches memory, sockets and shared memory, so the process can be
-// confined to an empty chroot and dropped to an unprivileged uid.
+// Privilege drop: chroot + setuid to an unprivileged user.	Every file the
+// daemon may ever touch (the lookup database and the /dev/null idle fd used
+// for EMFILE recovery) is opened before this point, and the listening socket
+// is already bound, so afterwards nothing but memory, sockets and shared
+// memory is used and the process can be confined to an empty chroot and
+// dropped to an unprivileged uid.
 //
 // Must be called AFTER bind()/listen() (binding a privileged port requires
-// root). Refuses to run as root if a non-root target was requested, so the
-// sandbox can never silently degrade to "still root".
+// root).	Defaults: chroot to "." (the directory the daemon started from;
+// override with -j) then setuid to "nobody" (override with -u).	Explicitly
+// disabled with -r or with "-u root".	Fail-closed: refuses to start when a
+// sandbox was requested but cannot be applied, so it can never silently
+// degrade to "still root".
 static void sandbox(void)
 {
-	if (strcmp(sandbox_user, "root") == 0)
-		return;		// explicit opt-out
+	if (!drop_priv || strcmp(sandbox_user, "root") == 0)
+		return;		// explicit opt-out: -r or -u root
 
 	if (getuid() != 0 && geteuid() != 0) {
 		fprintf(stderr, "sandbox: not running as root, cannot chroot/setuid "
-			"to '%s'; use -u root to disable\n", sandbox_user);
+			"to '%s'; use -r or -u root to disable\n", sandbox_user);
 		exit(-1);
 	}
 
+	// Resolve the target user BEFORE chroot: getpwnam() reads /etc/passwd,
+	// which may not exist inside the jail.
 	struct passwd *pw = getpwnam(sandbox_user);
 	if (pw == NULL) {
 		fprintf(stderr, "sandbox: unknown user '%s'\n", sandbox_user);
 		exit(-1);
 	}
 
-	if (chroot(".") < 0) {
+	if (chroot(jail_dir) < 0) {
 		perror("sandbox: chroot");
 		exit(-1);
 	}
 	if (chdir("/") < 0)	// guard against relative-path escapes
 		perror("sandbox: chdir");
 
+	// Drop privileges as the last step, in a fixed order: clear supplementary
+	// groups first, then setgid, then setuid, and verify that root is gone.
+	if (setgroups(0, NULL) < 0) {
+		perror("sandbox: setgroups");
+		exit(-1);
+	}
 	if (setgid(pw->pw_gid) < 0) {
 		perror("sandbox: setgid");
 		exit(-1);
@@ -319,17 +335,15 @@ static void sandbox(void)
 		perror("sandbox: setuid");
 		exit(-1);
 	}
-	if (getuid() != pw->pw_uid || geteuid() != pw->pw_uid) {
-		fprintf(stderr, "sandbox: failed to drop privileges to '%s'\n", sandbox_user);
-		exit(-1);
-	}
-	if (getgid() != pw->pw_gid || getegid() != pw->pw_gid) {
-		fprintf(stderr, "sandbox: failed to drop group to '%s'\n", sandbox_user);
+	if (getuid() != pw->pw_uid || geteuid() != pw->pw_uid
+	    || getgid() != pw->pw_gid || getegid() != pw->pw_gid) {
+		fprintf(stderr, "sandbox: failed to drop privileges to '%s'\n",
+			sandbox_user);
 		exit(-1);
 	}
 	if (debug)
-		printf("sandbox: chroot'd, now running as uid=%d gid=%d\n",
-		       pw->pw_uid, pw->pw_gid);
+		printf("sandbox: chroot to '%s', now running as uid=%d gid=%d\n",
+		       jail_dir, pw->pw_uid, pw->pw_gid);
 }
 
 int main(int argc, char *argv[])
@@ -339,13 +353,14 @@ int main(int argc, char *argv[])
 	struct epoll_event event, *events;
 
 	int c;
-	while ((c = getopt(argc, argv, "d:m:f6u:h")) != EOF)
+	while ((c = getopt(argc, argv, "d:m:f6u:j:rh")) != EOF)
 		switch (c) {
 		case 'd':
 			debug = atoi(optarg);;
 			break;
 		case 'm':
 			strncpy(mmdbfilename, optarg, MAXLEN - 1);
+			mmdbfilename[MAXLEN - 1] = 0;
 			break;
 		case 'f':
 			fork_and_do = 1;
@@ -354,7 +369,15 @@ int main(int argc, char *argv[])
 			ipv6 = 1;
 			break;
 		case 'u':
-			sandbox_user = optarg;
+			strncpy(sandbox_user, optarg, sizeof(sandbox_user) - 1);
+			sandbox_user[sizeof(sandbox_user) - 1] = 0;
+			break;
+		case 'j':
+			strncpy(jail_dir, optarg, sizeof(jail_dir) - 1);
+			jail_dir[sizeof(jail_dir) - 1] = 0;
+			break;
+		case 'r':
+			drop_priv = 0;
 			break;
 		case 'h':
 			usage();
@@ -483,7 +506,11 @@ int main(int argc, char *argv[])
 							infd = accept(listenfd, NULL, 0);
 							if (infd == -1) {
 								if ((errno == EAGAIN) || (errno == EWOULDBLOCK)) {	/*  all incoming connections processed. */
-									idle_fd = open("/dev/null", O_RDONLY);
+									{
+										int new_idle = open("/dev/null", O_RDONLY);
+										if (new_idle >= 0)
+											idle_fd = new_idle;
+									}
 									break;
 								} else {
 									perror("error: sencond accept");
@@ -491,7 +518,11 @@ int main(int argc, char *argv[])
 								}
 							}
 							close(infd);
-							idle_fd = open("/dev/null", O_RDONLY);
+							{
+								int new_idle = open("/dev/null", O_RDONLY);
+								if (new_idle >= 0)
+									idle_fd = new_idle;
+							}
 							continue;
 						} else {
 							perror("error: accept new client");

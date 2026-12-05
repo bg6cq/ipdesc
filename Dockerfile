@@ -1,7 +1,8 @@
 FROM scratch
-ADD 17monipdb.datx /
+ADD ipipfree.ipdb /
+ADD dbip-city-lite-2026-06.mmdb /
 ADD ipdescd /
-CMD ["/ipdescd","-f"]
+CMD ["/ipdescd", "-m", "/dbip-city-lite-2026-06.mmdb", "-f", "-u", "root"]
 
 EXPOSE 80
 
