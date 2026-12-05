@@ -1,3 +1,13 @@
 17monipdb.dat
 ipdescd
 *~
+
+# 数据库文件（含版权限制，不应提交）
+*.mmdb
+ipipfree.ipdb
+17monipdb.datx
+
+# 编译产物
+ipdesc
+ipiptest
+showlookupcount
